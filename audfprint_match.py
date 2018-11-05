@@ -5,6 +5,36 @@ audfprint_match.py
 Fingerprint matching code for audfprint
 
 2014-05-26 Dan Ellis dpwe@ee.columbia.edu
+
+
+Output:
+
+    Track - matched track from the datastore
+    query_match_length - returns how many query seconds matched the resulting track
+    query_match_start_at - returns time position where resulting track started to match in the query
+    track_match_start_at - returns time position where the query started to match in the resulting track
+    track_start_at - returns an approximation where does the matched track starts, always relative to the query
+    Coverage - returns a value between [0, 1], informing how much the query covered the resulting track (i.e. a 2 minutes query found a 30 seconds track within it, starting at 100th second, coverage will be equal to (120 - 100)/30 ~= 0.66)
+    Confidence - returns a value between [0, 1]. A value below 0.15 is most probably a false positive. A value bigger than 0.15 is very likely to be an exact match. For good audio quality queries you can expect getting a confidence > 0.5.
+    Stats contains useful statistics information for fine-tuning the algorithm:
+    query_duration - time in milliseconds spend just querying the fingerprints datasource.
+    fingerprinting_duration - time in milliseconds spent generating the acousting fingerprints from the media file.
+    total_tracks_analyzed - total # of tracks analyzed during query time. If this number exceeds 50, try optimizing your configuration.
+    total_fingerprints_analyzed - total # of fingerprints analyzed during query time. If this number exceeds 500, try optimizing your configuration.
+
+    o = {}
+    o['track'] = ''
+    o['query_match_length'] = 0.0
+    o['query_match_start_at'] = 0.0
+    o['track_match_start_at'] = 0.0
+    o['track_start_at'] = 0.0
+    o['coverage'] = 0.0
+    o['confidence'] = 0.0
+    o['query_duration'] = 0.0
+    o['fingerprinting_duration'] = 0.0
+    o['total_tracks_analyzed'] = 0.0
+    o['total_fingerprints_analyzed'] = 0.0
+
 """
 from __future__ import division, print_function
 import os
@@ -21,6 +51,7 @@ import audfprint_analyze  # for localtest and illustrate
 import audio_read
 
 
+import json
 def process_info():
     rss = usrtime = 0
     p = psutil.Process(os.getpid())
@@ -115,6 +146,9 @@ class Matcher(object):
         # If there are a lot of matches within a single track at different
         # alignments, stop looking after a while.
         self.max_alignments_per_id = 100
+
+
+        self.fingerprinting_duration = 0.0
 
     def _best_count_ids(self, hits, ht):
         """ Return the indexes for the ids with the best counts.
@@ -315,8 +349,8 @@ class Matcher(object):
         """
         # find the implicated id, time pairs from hash table
         # log("nhashes=%d" % np.shape(hashes)[0])
+        # print('hashes', hashes)
         hits = ht.get_hits(hashes)
-
         bestids, rawcounts = self._best_count_ids(hits, ht)
 
         # log("len(rawcounts)=%d max(rawcounts)=%d" %
@@ -326,6 +360,7 @@ class Matcher(object):
         else:
             results = self._exact_match_counts(hits, bestids, rawcounts,
                                                hashesfor)
+        # print('results', results)
         # Sort results by filtered count, descending
         results = results[(-results[:, 1]).argsort(),]
         # Where was our best hit in the unfiltered count ranking?
@@ -352,7 +387,9 @@ class Matcher(object):
             timeoffs, rawmatchcount), also length of input file in sec,
             and count of raw query hashes extracted
         """
+        tic = time.clock()
         q_hashes = analyzer.wavfile2hashes(filename)
+        self.fingerprinting_duration = time.clock() - tic
         # Fake durations as largest hash time
         if len(q_hashes) == 0:
             durd = 0.0
@@ -363,11 +400,14 @@ class Matcher(object):
                 numberstring = "#%d" % number
             else:
                 numberstring = ""
-            print(time.ctime(), "Analyzed", numberstring, filename, "of",
-                  ('%.3f' % durd), "s "
-                                   "to", len(q_hashes), "hashes")
+            # print(time.ctime(), "Analyzed", numberstring, filename, "of",
+            #       ('%.3f' % durd), "s "
+            #                        "to", len(q_hashes), "hashes")
         # Run query
+        tic = time.clock()
         rslts = self.match_hashes(ht, q_hashes)
+        self.fingerprinting_duration += time.clock() - tic
+
         # Post filtering
         if self.sort_by_time:
             rslts = rslts[(-rslts[:, 2]).argsort(), :]
@@ -413,6 +453,81 @@ class Matcher(object):
                 if self.illustrate:
                     self.illustrate_match(analyzer, ht, qry)
         return msgrslt
+
+
+    def file_match_to_objs(self, analyzer, ht, qry, number=None):
+        """ Perform a match on a single input file, return list
+            of utf-8 json objects
+
+        track:
+            Name of the Track.
+
+        query_match_length:
+            The length in seconds of how long the measure/match has taken within the query.
+
+        query_match_start_at:
+            The time in seconds when the match starts to occur in relation to the query time.
+
+        track_match_start_at:
+            The time in seconds when the match starts to occur in relation to the track time.
+
+        coverage:
+            Percentage of the query duration in relation to the matched track duration.
+
+        fingerprinting_duration:
+            How long it has take to fingerprint the query.
+
+        query_duration:
+            The length of the query in seconds.
+
+        total_fingerprints_analyzed:
+            The count of all the hits within the database in quest.
+
+        total_tracks_analyzed:
+            How many tracks have been hit through `total_fingerprints_analyzed`
+
+        """
+        o = {}
+        o['track'] = 'NOMATCH'
+        o['query_match_length'] = 0.0
+        o['query_match_start_at'] = 0.0
+        o['track_match_start_at'] = 0.0
+        o['coverage'] = 0.0
+        o['fingerprinting_duration'] = self.fingerprinting_duration
+
+        rslts, dur, nhash = self.match_file(analyzer, ht, qry, number)
+        t_hop = analyzer.n_hop / analyzer.target_sr
+        o['query_duration'] = dur
+        o['total_fingerprints_analyzed'] = nhash
+        msgrslt = []
+
+        if len(rslts) == 0:
+            # No matches returned at all
+            nhashaligned = 0
+        else:
+            for (tophitid, nhashaligned, aligntime, nhashraw, rank,
+                 min_time, max_time) in rslts:
+                # figure the number of raw and aligned matches for top hit
+                o['track'] = ht.names[tophitid]
+                if self.verbose:
+                    if self.find_time_range:
+                        msg = ("Matched {:6.1f} s starting at {:6.1f} s in {:s}"
+                               " to time {:6.1f} s in {:s}").format(
+                                (max_time - min_time) * t_hop, min_time * t_hop, qry,
+                                (min_time + aligntime) * t_hop, ht.names[tophitid])
+                        o['query_match_length'] = (max_time - min_time) * t_hop
+                        o['query_match_start_at'] = min_time * t_hop
+                        o['track_match_start_at'] = (min_time + aligntime) * t_hop
+                    else:
+                        o['query_match_start_at'] = aligntime * t_hop
+                    o['coverage'] = dur/ht.durationperiod[tophitid]
+                    o['total_tracks_analyzed'] = rank
+                    o['confidence'] = nhashaligned/nhashraw
+                    o['total_fingerprints_analyzed'] = nhashraw
+                if self.illustrate:
+                    self.illustrate_match(analyzer, ht, qry)
+        track_hashes = ht.retrieve(o['track'])
+        return o
 
     def illustrate_match(self, analyzer, ht, filename):
         """ Show the query fingerprints and the matching ones
@@ -462,15 +577,13 @@ class Matcher(object):
         # Return
         return results
 
-
 def localtest():
     """Function to provide quick test"""
     pat = '/Users/dpwe/projects/shazam/Nine_Lives/*mp3'
     qry = 'query.mp3'
     hash_tab = audfprint_analyze.glob2hashtable(pat)
     matcher = Matcher()
-    rslts, dur, nhash = matcher.match_file(audfprint_analyze.g2h_analyzer,
-                                           hash_tab, qry)
+    rslts, dur, nhash = matcher.match_file(audfprint_analyze.g2h_analyzer, hash_tab, qry)
     t_hop = 0.02322
     print("Matched", qry, "(", dur, "s,", nhash, "hashes)",
           "as", hash_tab.names[rslts[0][0]],
