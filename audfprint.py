@@ -17,6 +17,7 @@ import time  # For reporting progress time
 
 import docopt  # For command line interface
 import joblib  # for match
+import json
 
 import audfprint_analyze  # The actual analyzer class/code
 import audfprint_match  # Access to match functions, used in command line interface
@@ -35,12 +36,16 @@ def filename_list_iterator(filelist, wavdir, wavext, listflag):
     """ Iterator to yeild all the filenames, possibly interpreting them
         as list files, prepending wavdir """
     if not listflag:
+        # print(filelist)
         for filename in filelist:
-            yield os.path.join(wavdir, filename + wavext)
+            # print('listflag', os.path.join(wavdir, filename + wavext))
+            yield filename#os.path.join(wavdir, filename + wavext)
     else:
+        # print(filelist)
         for listfilename in filelist:
             with open(listfilename, 'r') as f:
                 for filename in f:
+                    # print('|', os.path.join(wavdir, filename.rstrip('\n') + wavext))
                     yield os.path.join(wavdir, filename.rstrip('\n') + wavext)
 
 
@@ -130,7 +135,7 @@ def make_ht_from_list(analyzer, filelist, hashbits, depth, maxtime, pipe=None):
     # Add in the files
     for filename in filelist:
         hashes = analyzer.wavfile2hashes(filename)
-        ht.store(filename, hashes)
+        ht.store(filename, hashes, analyzer.density)
     # Pass back to caller
     if pipe:
         pipe.send(ht)
@@ -161,17 +166,17 @@ def do_cmd(cmd, analyzer, hash_tab, filename_iter, matcher, outdir, type, report
     elif cmd == 'match':
         # Running query, single-core mode
         for num, filename in enumerate(filename_iter):
-            msgs = matcher.file_match_to_msgs(analyzer, hash_tab, filename, num)
-            report(msgs)
+            results = matcher_file_match(matcher, analyzer, hash_tab, filename, num)
+            report(results, True)
 
     elif cmd == 'new' or cmd == 'add':
         # Adding files
         tothashes = 0
         ix = 0
         for filename in filename_iter:
-            report([time.ctime() + " ingesting #" + str(ix) + ": "
-                    + filename + " ..."])
             dur, nhash = analyzer.ingest(hash_tab, filename)
+            # report([time.ctime() + " ingesting #" + str(ix) +" : "+ filename + " "+ str(hash_table.track_duration(filename))+"s ..."+str(nhash/dur)+"hashes/s"])
+            report(["ingesting # {} : track: {}, duration[sec]: {}, density[hashes/sec]: {} ".format(str(ix), filename, str(hash_table.track_duration(filename)), str(nhash//dur))])
             tothashes += nhash
             ix += 1
 
@@ -229,9 +234,11 @@ def multiproc_add(analyzer, hash_tab, filename_iter, report, ncores):
         pr[core].join()
 
 
-def matcher_file_match_to_msgs(matcher, analyzer, hash_tab, filename):
+def matcher_file_match(matcher, analyzer, hash_tab, filename, num=None):
     """Cover for matcher.file_match_to_msgs so it can be passed to joblib"""
-    return matcher.file_match_to_msgs(analyzer, hash_tab, filename)
+    if matcher.json:    # add for json parsing
+        return matcher.file_match_to_objs(analyzer, hash_tab, filename, num)
+    return matcher.file_match_to_msgs(analyzer, hash_tab, filename, num)
 
 
 def do_cmd_multiproc(cmd, analyzer, hash_tab, filename_iter, matcher,
@@ -253,12 +260,12 @@ def do_cmd_multiproc(cmd, analyzer, hash_tab, filename_iter, matcher,
         msgslist = joblib.Parallel(n_jobs=ncores)(
                 # Would use matcher.file_match_to_msgs(), but you
                 # can't use joblib on an instance method
-                joblib.delayed(matcher_file_match_to_msgs)(matcher, analyzer,
-                                                           hash_tab, filename)
+                joblib.delayed(matcher_file_match)(matcher, analyzer,
+                                                    hash_tab, filename)
                 for filename in filename_iter
         )
         for msgs in msgslist:
-            report(msgs)
+            report(msgs, True)
 
     elif cmd == 'new' or cmd == 'add':
         # We add by forking multiple parallel threads each running
@@ -288,7 +295,7 @@ def setup_analyzer(args):
     # set default value for shifts depending on mode
     if analyzer.shifts == 0:
         # Default shift is 4 for match, otherwise 1
-        analyzer.shifts = 4 if args['match'] else 1
+        analyzer.shifts = 4 if args.get('match') else 1
     analyzer.fail_on_error = not args['--continue-on-error']
     return analyzer
 
@@ -305,6 +312,7 @@ def setup_matcher(args):
     matcher.exact_count = args['--exact-count'] | args['--illustrate'] | args['--illustrate-hpf']
     matcher.illustrate = args['--illustrate'] | args['--illustrate-hpf']
     matcher.illustrate_hpf = args['--illustrate-hpf']
+    matcher.json = args.get('--json')
     matcher.verbose = args['--verbose']
     matcher.find_time_range = args['--find-time-range']
     matcher.time_quantile = float(args['--time-quantile'])
@@ -316,12 +324,23 @@ def setup_reporter(args):
     """ Creates a logging function, either to stderr or file"""
     opfile = args['--opfile']
     if opfile and len(opfile):
-        f = open(opfile, "w")
-
-        def report(msglist):
-            """Log messages to a particular output file"""
-            for msg in msglist:
-                f.write(msg + "\n")
+        if args['--json']:  # if args is JSON file, we need to serialize for each arg set
+            if os.path.exists(opfile):  # following spirit of text-output, clobber existing file
+                os.unlink(opfile)
+            def report(msglist, is_data=False):
+                """Log messages to a particular output file"""
+                # right now, if it's a string, dump to console, otherwise we assume 
+                # it's a friendly object and pass through to JSON append function
+                if not is_data:
+                    print(msglist)
+                else:
+                    audfprint_match.json_append_objs(opfile, msglist)
+        else:
+            f = open(opfile, "w")
+            def report(msglist, is_data=False):
+                """Log messages to a particular output file"""
+                for msg in msglist:
+                    f.write(msg + "\n")
     else:
         def report(msglist):
             """Log messages by printing to stdout"""
@@ -374,13 +393,14 @@ Options:
   -v <val>, --verbose <val>       Verbosity level [default: 1]
   -I, --illustrate                Make a plot showing the match
   -J, --illustrate-hpf            Plot the match, using onset enhancement
+  -O, --json                      Return json object instead of string
   -W <dir>, --wavdir <dir>        Find sound files under this dir [default: ]
   -V <ext>, --wavext <ext>        Extension to add to wav file names [default: ]
   --version                       Report version number
   --help                          Print this message
 """
 
-__version__ = 20150406
+__version__ = 20190116
 
 
 def main(argv):
@@ -480,8 +500,8 @@ def main(argv):
                skip_existing=args['--skip-existing'],
                strip_prefix=args['--wavdir'])
 
-    elapsedtime = time_clock() - initticks
-    if analyzer and analyzer.soundfiletotaldur > 0.:
+    elapsedtime = time.clock() - initticks
+    if analyzer and analyzer.soundfiletotaldur > 0. and not args['--verbose']:
         print("Processed "
               + "%d files (%.1f s total dur) in %.1f s sec = %.3f x RT" \
               % (analyzer.soundfilecount, analyzer.soundfiletotaldur,

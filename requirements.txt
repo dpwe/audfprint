@@ -2,4 +2,6 @@ numpy
 scipy
 docopt
 joblib
+audioread
+matplotlib
 psutil

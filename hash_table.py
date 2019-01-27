@@ -13,6 +13,7 @@ import gzip
 import math
 import os
 import random
+import subprocess
 import sys
 
 import numpy as np
@@ -36,6 +37,13 @@ HT_COMPAT_VERSION = 20170724
 # Earliest version that can be updated with load_old
 HT_OLD_COMPAT_VERSION = 20140920
 
+def track_duration(filename):
+    try:
+        duration = subprocess.check_output(' '.join(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', '\"{}\"'.format(filename)]), shell=True).splitlines()[0].decode('utf-8')
+        duration = float(duration)
+    except subprocess.CalledProcessError:
+        duration = 0
+    return duration
 
 def _bitsfor(maxval):
     """ Convert a maxval into a number of bits (left shift).
@@ -73,6 +81,8 @@ class HashTable(object):
             self.names = []
             # track number of hashes stored per id
             self.hashesperid = np.zeros(0, np.uint32)
+            self.durationperiod = np.zeros(0, np.float32)
+            self.densityperid = np.zeros(0, np.float32)
             # Empty params
             self.params = {}
             # Record the current version
@@ -86,12 +96,16 @@ class HashTable(object):
         self.counts[:] = 0
         self.names = []
         self.hashesperid.resize(0)
+        self.durationperiod.resize(0)
+        self.densityperid.resize(0)
         self.dirty = True
 
-    def store(self, name, timehashpairs):
+    def store(self, name, timehashpairs, density):
         """ Store a list of hashes in the hash table
             associated with a particular name (or integer ID) and time.
         """
+        duration = track_duration(name)
+        # print('store', name, track_duration)
         id_ = self.name_to_id(name, add_if_missing=True)
         # Now insert the hashes
         hashmask = (1 << self.hashbits) - 1
@@ -134,6 +148,9 @@ class HashTable(object):
             self.counts[hash_] = count + 1
         # Record how many hashes we (attempted to) save for this id
         self.hashesperid[id_] += len(timehashpairs)
+        # print(track_duration, type(track_duration))
+        self.durationperiod[id_] += duration
+        self.densityperid[id_] += density
         # Mark as unsaved
         self.dirty = True
 
@@ -242,6 +259,8 @@ class HashTable(object):
         self.counts = temp.counts
         self.names = temp.names
         self.hashesperid = np.array(temp.hashesperid).astype(np.uint32)
+        self.durationperiod = np.array(temp.durationperiod).astype(np.float32)
+        self.densityperid = np.array(temp.densityperid).astype(np.float32)
         self.dirty = False
         self.params = params
 
@@ -278,6 +297,8 @@ class HashTable(object):
         self.names = [str(val[0]) if len(val) > 0 else []
                       for val in mht['HashTableNames'][0]]
         self.hashesperid = np.array(mht['HashTableLengths'][0]).astype(np.uint32)
+        self.durationperiod = np.array(mht['HashTableDurations'][0]).astype(np.float32)
+        self.densityperid = np.array(mht['HashTableDensities'][0]).astype(np.float32)
         # Matlab uses 1-origin for the IDs in the hashes, but the Python code
         # also skips using id_ 0, so that names[0] corresponds to id_ 1.
         # Otherwise unmodified database
@@ -297,6 +318,8 @@ class HashTable(object):
         # size = len(self.counts)
         self.names += ht.names
         self.hashesperid = np.append(self.hashesperid, ht.hashesperid)
+        self.durationperiod = np.append(self.durationperiod, ht.durationperiod)
+        self.densityperid = np.append(self.densityperid, ht.densityperid)
         # Shift all the IDs in the second table down by ncurrent
         idoffset = (1 << self.maxtimebits) * ncurrent
         for hash_ in np.nonzero(ht.counts)[0]:
@@ -334,9 +357,13 @@ class HashTable(object):
                     id_ = self.names.index(None)
                     self.names[id_] = name
                     self.hashesperid[id_] = 0
+                    self.durationperiod[id_] = (name)
+                    self.densityperid[id_] = 0
                 except ValueError:
                     self.names.append(name)
                     self.hashesperid = np.append(self.hashesperid, [0])
+                    self.durationperiod = np.append(self.durationperiod, [0])
+                    self.densityperid = np.append(self.densityperid, [0])
             id_ = self.names.index(name)
         else:
             # we were passed in a numerical id
@@ -360,6 +387,8 @@ class HashTable(object):
             hashes_removed += np.sum(id_in_table[hash_])
         self.names[id_] = None
         self.hashesperid[id_] = 0
+        self.durationperiod[id_] = 0
+        self.densityperid[id_] = 0
         self.dirty = True
         print("Removed", name, "(", hashes_removed, "hashes).")
 
@@ -386,6 +415,11 @@ class HashTable(object):
         """ List all the known items. """
         if not print_fn:
             print_fn = print
-        for name, count in zip(self.names, self.hashesperid):
+        for name, count, duration, density in zip(self.names, self.hashesperid, self.durationperiod, self.densityperid):
+            # the purpose of this display is to improve fingreptinting parameter in order to compare across multiple batches
             if name:
-                print_fn(name + " (" + str(count) + " hashes)")
+                if duration != 0 and duration > 0:
+                    real_density = str(float(count)/duration)
+                    print_fn("track: \'{}\', hash_count[units]: {}, duration[s]: {}, real_density: {}, fingerprinted_density: {}".format(name, str(count), duration, real_density, density))
+                else:
+                    print_fn("track: \'{}\', hash_count[units]: {}, duration[s]: {}, fingerprinted_density: {}".format(name, str(count), duration, density))
