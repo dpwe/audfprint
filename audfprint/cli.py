@@ -9,6 +9,7 @@ Port of the Matlab implementation.
 2014-05-25 Dan Ellis dpwe@ee.columbia.edu
 """
 from __future__ import division, print_function
+from logging.handlers import RotatingFileHandler
 
 # For reporting progress time
 import time
@@ -21,12 +22,14 @@ import sys
 import multiprocessing
 import joblib
 
+from audfprint import LOG
+
 # The actual analyzer class/code
-import audfprint_analyze
+from audfprint import audfprint_analyze
 # Access to match functions, used in command line interface
-import audfprint_match
+from audfprint import audfprint_match
 # My hash_table implementation
-import hash_table
+from audfprint import hash_table
 
 
 if sys.version_info[0] >= 3:
@@ -119,7 +122,8 @@ def file_precompute_peaks_or_hashes(analyzer, filename, precompdir,
 def file_precompute(analyzer, filename, precompdir, type='peaks', skip_existing=False, strip_prefix=None):
     """ Perform precompute action for one file, return list
         of message strings """
-    print(time.ctime(), "precomputing", type, "for", filename, "...")
+    LOG.info('%s precomputing %s for %s ...', time.ctime(), type, filename)
+    #print(time.ctime(), "precomputing", type, "for", filename, "...")
     hashes_not_peaks = (type == 'hashes')
     return file_precompute_peaks_or_hashes(analyzer, filename, precompdir,
                                            hashes_not_peaks=hashes_not_peaks,
@@ -320,19 +324,26 @@ def setup_matcher(args):
 # Command to construct the reporter object
 def setup_reporter(args):
     """ Creates a logging function, either to stderr or file"""
+    # not really sure how we should handle this.
+    # but lets do this for now.
+
     opfile = args['--opfile']
     if opfile and len(opfile):
-        f = open(opfile, "w")
+        # Add a file handle to the msges is written to the log.
+        rfh = RotatingFileHandler(opfile, 'a', 512000, 3)
+        LOG.addHandler(rfh)
 
         def report(msglist):
             """Log messages to a particular output file"""
             for msg in msglist:
-                f.write(msg + "\n")
+                LOG.info(msg)
+                # f.write(msg + "\n")
     else:
         def report(msglist):
             """Log messages by printing to stdout"""
             for msg in msglist:
-                print(msg)
+                LOG.info(msg)
+                # print(msg)
     return report
 
 
@@ -389,9 +400,10 @@ Options:
 __version__ = 20150406
 
 
-def main(argv):
+def main():
     """ Main routine for the command-line interface to audfprint """
     # Other globals set from command line
+    argv = sys.argv
     args = docopt.docopt(USAGE, version=__version__, argv=argv[1:])
 
     # Figure which command was chosen
@@ -435,10 +447,9 @@ def main(argv):
             # Check that the output directory can be created before we start
             ensure_dir(os.path.split(dbasename)[0])
             # Create a new hash table
-            hash_tab = hash_table.HashTable(
-                    hashbits=int(args['--hashbits']),
-                    depth=int(args['--bucketsize']),
-                    maxtime=(1 << int(args['--maxtimebits'])))
+            hash_tab = hash_table.HashTable(hashbits=int(args['--hashbits']),
+                                            depth=int(args['--bucketsize']),
+                                            maxtime=(1 << int(args['--maxtimebits'])))
             # Set its samplerate param
             if analyzer:
                 hash_tab.params['samplerate'] = analyzer.target_sr
@@ -446,12 +457,14 @@ def main(argv):
         else:
             # Load existing hash table file (add, match, merge)
             if args['--verbose']:
-                report([time.ctime() + " Reading hash table " + dbasename])
+                LOG.debug('Reading hashtable %s', dbasename)
+                # report([time.ctime() + " Reading hash table " + dbasename])
             hash_tab = hash_table.HashTable(dbasename)
             if analyzer and 'samplerate' in hash_tab.params \
                     and hash_tab.params['samplerate'] != analyzer.target_sr:
                 # analyzer.target_sr = hash_tab.params['samplerate']
-                print("db samplerate overridden to ", analyzer.target_sr)
+                LOG.info('db samplerate overridden to %s', analyzer.target_sr)
+                # print("db samplerate overridden to ", analyzer.target_sr)
     else:
         # The command IS precompute
         # dummy empty hash table
@@ -463,7 +476,7 @@ def main(argv):
     matcher = setup_matcher(args) if cmd == 'match' else None
 
     filename_iter = filename_list_iterator(
-            args['<file>'], args['--wavdir'], args['--wavext'], args['--list'])
+        args['<file>'], args['--wavdir'], args['--wavext'], args['--list'])
 
     #######################
     # Run the main commmand
@@ -488,10 +501,13 @@ def main(argv):
 
     elapsedtime = time_clock() - initticks
     if analyzer and analyzer.soundfiletotaldur > 0.:
-        print("Processed "
-              + "%d files (%.1f s total dur) in %.1f s sec = %.3f x RT" \
-              % (analyzer.soundfilecount, analyzer.soundfiletotaldur,
-                 elapsedtime, (elapsedtime / analyzer.soundfiletotaldur)))
+        LOG.debug('Processed %d files %.1f s total dur in %.1f s sec = %.3f x RT',
+                  analyzer.soundfilecount, analyzer.soundfiletotaldur,
+                  elapsedtime, (elapsedtime / analyzer.soundfiletotaldur))
+        # print("Processed "
+        #      + "%d files (%.1f s total dur) in %.1f s sec = %.3f x RT" \
+        #      % (analyzer.soundfilecount, analyzer.soundfiletotaldur,
+        #         elapsedtime, (elapsedtime / analyzer.soundfiletotaldur)))
 
     # Save the hash table file if it has been modified
     if hash_tab and hash_tab.dirty:
