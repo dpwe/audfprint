@@ -3,5 +3,5 @@ install: pip install flake8
 before_script: flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
 script:
   - python profile_audfprint.py
-	- python profile_audfprint_match.py
-	- python report_prof.py
+  - python profile_audfprint_match.py
+  - python report_prof.py
