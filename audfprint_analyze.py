@@ -361,7 +361,7 @@ class Analyzer(object):
                 if self.fail_on_error:
                     print(e)
                     raise IOError(message)
-                print(message, "skipping")
+                print(message, repr(e), "skipping")
                 d = []
                 sr = self.target_sr
             # Store duration in a global because it's hard to handle
